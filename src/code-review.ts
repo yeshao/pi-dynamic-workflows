@@ -1,158 +1,204 @@
 /**
- * Multi-angle parallel code review workflow.
- * 7 specialized finder agents → verify pass → ranked report.
+ * Multi-angle parallel code review workflow — enhanced with OCR-style
+ * structured findings (category + severity) and per-file rule targeting.
+ *
+ * Architecture (mirrors OpenCodeReview's deterministic × agent hybrid):
+ *   1. File selection  — deterministic: parse diff → filter → group by rule.
+ *   2. Rule resolution — deterministic: match each file to its review rule
+ *      (4-layer priority chain: explicit > project > user > system).
+ *   3. Review          — agent: per-group finder agents review their files
+ *      with the matched rule as the checklist.
+ *   4. Verify          — agent: each finding gets a 3-way verdict
+ *      (CONFIRMED / PLAUSIBLE / REFUTED) with structured reasoning.
+ *   5. Report          — deterministic rank + agent synthesis.
  */
 
-/**
- * Hard cap on diff characters fed into the review. This bounds worst-case
- * prompt size across 7 parallel finders + a per-candidate verify pass, even
- * when the diff-source exec step (see builtin-commands.ts) already raised its
- * own maxBuffer and successfully read a very large diff. Oversized diffs are
- * truncated rather than rejected — findings in the untruncated prefix still
- * have value — and the truncation is surfaced to the user, not silent.
- */
+/** Max diff characters fed to a single finder agent. */
 export const MAX_DIFF_CHARS = 200_000;
+
+/** Max diff characters per *file* when bundling many files into one review. */
+export const MAX_FILE_DIFF_CHARS = 50_000;
+
+/** OCR-style finding categories. */
+export const FINDING_CATEGORIES = [
+	"bug",
+	"security",
+	"performance",
+	"maintainability",
+	"test",
+	"style",
+	"documentation",
+	"other",
+] as const;
+export type FindingCategory = (typeof FINDING_CATEGORIES)[number];
+
+/** OCR-style severity levels. */
+export const FINDING_SEVERITIES = [
+	"critical",
+	"high",
+	"medium",
+	"low",
+] as const;
+export type FindingSeverity = (typeof FINDING_SEVERITIES)[number];
 
 /**
  * Generate a code-review workflow script.
  *
- * The workflow expects `args` to be passed with shape:
- *   { diff: string, diffSource: string }
+ * Expected `args` shape (prepared by the command handler):
+ *   {
+ *     fileGroups: Array<{
+ *       files: string[],            // file paths in this group
+ *       instruction: string,        // resolved review rule
+ *       layer: string,              // which rule layer matched
+ *       perFileDiffs: Record<string, string>,  // path → diff text
+ *     }>,
+ *     diffSource: string,           // human-readable diff origin
+ *   }
  *
- * Model tier routing follows the spec:
- *   Finders A/B/C → medium (correctness)
- *   Finders D/E/F → small  (cleanup)
- *   Finder  G     → big    (altitude / abstraction)
- *   Synthesis     → big
+ * The command handler does the deterministic work (diff parsing, file
+ * filtering, rule resolution) and passes structured groups in. The workflow
+ * script focuses on the agent work: review → verify → report.
  */
 export function generateCodeReviewWorkflow(): string {
-  return `export const meta = {
+	return `export const meta = {
   name: 'code_review',
-  description: 'Multi-angle parallel code review: 7 finder angles + verify pass → ranked findings',
+  description: 'Structured multi-angle code review: per-file rule targeting + verify pass → ranked findings with category & severity',
   phases: [
-    { title: 'Find' },
+    { title: 'Review' },
     { title: 'Verify' },
     { title: 'Report' },
   ],
 }
 
 const MAX_DIFF_CHARS = ${MAX_DIFF_CHARS}
-const rawDiff = (args && args.diff) || ''
+const MAX_FILE_DIFF_CHARS = ${MAX_FILE_DIFF_CHARS}
+const fileGroups = (args && args.fileGroups) || []
 const diffSource = (args && args.diffSource) || 'git diff HEAD'
-const diffTruncated = rawDiff.length > MAX_DIFF_CHARS
-const diff = diffTruncated ? rawDiff.slice(0, MAX_DIFF_CHARS) : rawDiff
-if (diffTruncated) {
-  log(
-    'Diff truncated for review: showing the first ' + MAX_DIFF_CHARS + ' of ' + rawDiff.length +
-    ' characters (' + (rawDiff.length - MAX_DIFF_CHARS) + ' omitted). Findings past the cut are not covered.'
-  )
-}
-const candidateSchema = {
+
+// ── Structured finding schema (OCR-style category + severity) ─────────────
+const findingSchema = {
   type: 'object',
   properties: {
-    candidates: {
+    findings: {
       type: 'array',
       items: {
         type: 'object',
         properties: {
           file: { type: 'string' },
           line: { type: 'number' },
+          category: { type: 'string', enum: ${JSON.stringify(FINDING_CATEGORIES)} },
+          severity: { type: 'string', enum: ${JSON.stringify(FINDING_SEVERITIES)} },
           summary: { type: 'string' },
           failure_scenario: { type: 'string' },
+          suggestion: { type: 'string' },
         },
-        required: ['file', 'line', 'summary', 'failure_scenario'],
+        required: ['file', 'line', 'category', 'severity', 'summary', 'failure_scenario'],
       },
     },
   },
-  required: ['candidates'],
+  required: ['findings'],
 }
 
-const diffBlock = '\\n\\n<diff source=\\"' + diffSource + '\\"' + (diffTruncated ? ' truncated=\\"true\\"' : '') + '>\\n' +
-  diff + (diffTruncated ? '\\n\\n[... diff truncated: ' + (rawDiff.length - MAX_DIFF_CHARS) + ' more characters omitted ...]' : '') +
-  '\\n</diff>\\n'
-const base = 'Use the read/grep tools to pull in any additional file context you need.' + diffBlock
+// ── Phase 1: Review — one finder per rule-group, with matched instruction ──
+phase('Review')
 
-phase('Find')
-const finders = await parallel([
-  () => agent(
-    'You are a line-by-line correctness scanner. Hunt ONLY for: inverted conditions, off-by-one errors, ' +
-    'null/nil dereferences, wrong variable used, swallowed errors. For each candidate name the exact file, ' +
-    'line number, a one-line summary, and the concrete failure scenario. Return ONLY issues you can justify ' +
-    'with a line in the diff.' + base,
-    { label: 'A-line-scan', tier: 'medium', schema: candidateSchema }
-  ),
-  () => agent(
-    'You are a removed-behavior auditor. For every deleted line or block in the diff: name the invariant ' +
-    'or contract it enforced, then find where (or prove) that contract is re-established elsewhere. ' +
-    'Report only gaps where the invariant is NOT re-established.' + base,
-    { label: 'B-removed-behavior', tier: 'medium', schema: candidateSchema }
-  ),
-  () => agent(
-    'You are a cross-file call-site tracer. For each function/method whose signature or behavior changed ' +
-    'in the diff: grep the codebase for callers, then check whether each call site is still correct after ' +
-    'the change. Report only call sites that are now broken or need updating.' + base,
-    { label: 'C-cross-file-tracer', tier: 'medium', schema: candidateSchema }
-  ),
-  () => agent(
-    'You are a reuse finder. Identify new code in the diff that duplicates existing helpers, utilities, ' +
-    'or patterns already present in the codebase. Propose the existing symbol that should be used instead.' + base,
-    { label: 'D-reuse', tier: 'small', schema: candidateSchema }
-  ),
-  () => agent(
-    'You are a simplification finder. Look for: redundant state that could be derived, copy-paste ' +
-    'variation that could be a shared function, and dead code introduced by the diff.' + base,
-    { label: 'E-simplification', tier: 'small', schema: candidateSchema }
-  ),
-  () => agent(
-    'You are an efficiency finder. Identify: redundant I/O or network calls, sequential work that could ' +
-    'be parallel, and blocking operations on the startup or hot path introduced by the diff.' + base,
-    { label: 'F-efficiency', tier: 'small', schema: candidateSchema }
-  ),
-  () => agent(
-    'You are an altitude reviewer. Assess whether the change is made at the RIGHT abstraction level. ' +
-    'Look for: bandaids on shared infrastructure that should be fixed at the root, fixes in the wrong ' +
-    'layer (e.g. compensating in the UI for a data model problem), or the change solving a symptom ' +
-    'rather than the cause.' + base,
-    { label: 'G-altitude', tier: 'big', schema: candidateSchema }
-  ),
-])
+// Build a review task per group. Each finder gets its files' diffs + the
+// group's resolved rule as a focused checklist (not a generic prompt).
+const reviewTasks = fileGroups.map((group, groupIdx) => {
+  // Bundle diffs for this group, capping per-file so a single large file
+  // doesn't blow the prompt. Truncation is logged, not silent.
+  const diffParts = []
+  let totalChars = 0
+  for (const file of group.files) {
+    const rawDiff = group.perFileDiffs[file] || ''
+    if (!rawDiff) continue
+    const capped = rawDiff.length > MAX_FILE_DIFF_CHARS
+      ? rawDiff.slice(0, MAX_FILE_DIFF_CHARS) + '\\n[... file diff truncated ...]'
+      : rawDiff
+    totalChars += capped.length
+    diffParts.push('### ' + file + '\\n' + capped)
+    if (totalChars > MAX_DIFF_CHARS) {
+      log('Group ' + groupIdx + ' diff capped at ' + MAX_DIFF_CHARS + ' chars (' + (totalChars - MAX_DIFF_CHARS) + ' omitted across ' + group.files.length + ' files)')
+      break
+    }
+  }
+  const diffBlock = diffParts.join('\\n\\n')
 
-// Collect and deduplicate candidates across all finders
-const allRaw = finders.flatMap((r, fi) => {
-  const label = ['A','B','C','D','E','F','G'][fi]
-  return ((r && r.candidates) || []).map((c) => ({ ...c, angle: label }))
+  return () => agent(
+    'You are a senior code reviewer. Review the changed files below for issues.\\n\\n' +
+    '## Review checklist (matched to these files)\\n' + group.instruction + '\\n\\n' +
+    '## Instructions\\n' +
+    '- Use the read/grep tools to pull in any additional file context you need.\\n' +
+    '- For each issue: name the exact file + line, classify its category and severity, ' +
+    'and describe the concrete failure scenario.\\n' +
+    '- Only report issues you can justify with evidence in the diff or file.\\n' +
+    '- If a finding has a clear fix, include a short suggestion.\\n\\n' +
+    '## Changed files (from ' + diffSource + ')\\n' + diffBlock,
+    { label: 'finder-g' + groupIdx, tier: 'medium', schema: findingSchema }
+  )
 })
 
-// Deduplicate: same file + line + first 40 chars of summary → keep first
-const seen = new Set()
-const allCandidates = allRaw.filter((c) => {
-  const key = (c.file || '') + ':' + (c.line || 0) + ':' + (c.summary || '').slice(0, 40)
-  if (seen.has(key)) return false
-  seen.add(key)
-  return true
+const groupResults = await parallel(reviewTasks)
+
+// Flatten + tag with group index for traceability
+const allFindings = groupResults.flatMap((r, groupIdx) => {
+  const g = fileGroups[groupIdx]
+  return ((r && r.findings) || []).map((f) => ({
+    ...f,
+    groupIndex: groupIdx,
+    groupLayer: g ? g.layer : 'unknown',
+  }))
 })
 
+// Deduplicate: same file + line + first 50 chars of summary → keep highest severity
+const severityRank = { critical: 0, high: 1, medium: 2, low: 3 }
+const seen = new Map()
+for (const f of allFindings) {
+  const key = (f.file || '') + ':' + (f.line || 0) + ':' + (f.summary || '').slice(0, 50)
+  const existing = seen.get(key)
+  if (!existing || severityRank[f.severity] < severityRank[existing.severity]) {
+    seen.set(key, f)
+  }
+}
+const uniqueFindings = [...seen.values()]
+
+// Build a file → diff map from all groups so verifiers can see the code.
+const fileDiffMap = {}
+for (const g of fileGroups) {
+  for (const file in g.perFileDiffs) {
+    if (!fileDiffMap[file]) fileDiffMap[file] = g.perFileDiffs[file]
+  }
+}
+
+// ── Phase 2: Verify — 3-way verdict with structured reasoning ─────────────
 phase('Verify')
-// NOTE: deliberately NOT using the verify() stdlib helper here. verify() only
+// NOTE: deliberately NOT using the verify() stdlib helper. verify() only
 // returns a boolean real/not-real vote; this phase needs the 3-way
-// CONFIRMED/PLAUSIBLE/REFUTED verdict so the synthesis report can hedge
-// ("worth a second look" vs "will break"). Since only REFUTED is filtered out
-// below, verify()'s boolean would collapse CONFIRMED and PLAUSIBLE into one
-// bucket and lose that signal for no behavioral gain — verify({reviewers: 1})
-// is already a single agent() call under the hood, same as this.
-const verdicts = allCandidates.length > 0
-  ? await parallel(allCandidates.map((c, i) => () =>
+// CONFIRMED/PLAUSIBLE/REFUTED verdict + reasoning so the report can hedge.
+const verdicts = uniqueFindings.length > 0
+  ? await parallel(uniqueFindings.map((f, i) => () =>
       agent(
-        'You are a verifier. Determine whether this code review finding is CONFIRMED, PLAUSIBLE, or REFUTED. ' +
-        'CONFIRMED = you can trace the exact failure in the diff. PLAUSIBLE = concern is valid but not certain. ' +
-        'REFUTED = finding is wrong or already handled.\\n\\n' +
-        'FINDING:\\nFile: ' + c.file + '\\nLine: ' + c.line + '\\nSummary: ' + c.summary + '\\n' +
-        'Failure scenario: ' + c.failure_scenario + diffBlock,
+        'You are a verifier. Determine whether this code review finding is CONFIRMED, PLAUSIBLE, or REFUTED.\\n\\n' +
+        'CONFIRMED = you can trace the exact failure in the code.\\n' +
+        'PLAUSIBLE = concern is valid but not certain without more context.\\n' +
+        'REFUTED = finding is wrong, already handled, or a false positive.\\n\\n' +
+        'FINDING:\\n' +
+        'File: ' + f.file + '\\n' +
+        'Line: ' + f.line + '\\n' +
+        'Category: ' + f.category + '\\n' +
+        'Severity: ' + f.severity + '\\n' +
+        'Summary: ' + f.summary + '\\n' +
+        'Failure scenario: ' + f.failure_scenario + '\\n\\n' +
+        'DIFF (' + f.file + '):\\n' + (fileDiffMap[f.file] ? (fileDiffMap[f.file].length > MAX_FILE_DIFF_CHARS ? fileDiffMap[f.file].slice(0, MAX_FILE_DIFF_CHARS) + '\\n[... truncated ...]' : fileDiffMap[f.file]) : '(no diff available)') + '\\n\\n' +
+        'Respond with your verdict and a one-sentence reason.',
         {
           label: 'verify-' + (i + 1),
           schema: {
             type: 'object',
-            properties: { verdict: { type: 'string', enum: ['CONFIRMED', 'PLAUSIBLE', 'REFUTED'] }, reason: { type: 'string' } },
+            properties: {
+              verdict: { type: 'string', enum: ['CONFIRMED', 'PLAUSIBLE', 'REFUTED'] },
+              reason: { type: 'string' },
+            },
             required: ['verdict'],
           },
         }
@@ -160,24 +206,57 @@ const verdicts = allCandidates.length > 0
     ))
   : []
 
-const surviving = allCandidates
-  .map((c, i) => ({ ...c, verdict: (verdicts[i] && verdicts[i].verdict) || 'PLAUSIBLE', verifyReason: (verdicts[i] && verdicts[i].reason) || '' }))
-  .filter((c) => c.verdict !== 'REFUTED')
+const surviving = uniqueFindings
+  .map((f, i) => ({
+    ...f,
+    verdict: (verdicts[i] && verdicts[i].verdict) || 'PLAUSIBLE',
+    verifyReason: (verdicts[i] && verdicts[i].reason) || '',
+  }))
+  .filter((f) => f.verdict !== 'REFUTED')
 
-// Rank: correctness (A/B/C) before cleanup (D/E/F) before altitude (G), cap at 10
-const rankAngle = (a) => ['A','B','C'].includes(a) ? 0 : ['D','E','F'].includes(a) ? 1 : 2
-surviving.sort((a, b) => rankAngle(a.angle) - rankAngle(b.angle))
-const top = surviving.slice(0, 10)
-
+// ── Phase 3: Report — rank + synthesize ────────────────────────────────────
 phase('Report')
+
+// Rank: severity first (critical > high > medium > low), then category
+// (bug/security > performance > maintainability > other > style/docs).
+const categoryRank = { bug: 0, security: 1, performance: 2, maintainability: 3, test: 4, other: 5, documentation: 6, style: 7 }
+surviving.sort((a, b) => {
+  const sev = severityRank[a.severity] - severityRank[b.severity]
+  if (sev !== 0) return sev
+  return (categoryRank[a.category] ?? 5) - (categoryRank[b.category] ?? 5)
+})
+const top = surviving.slice(0, 15)
+
 const synthesis = await agent(
-  'You are a senior code reviewer writing the final report. Below are the verified findings from a ' +
-  'multi-angle code review (already ranked by severity). Write a concise markdown report: ' +
-  '1 sentence per finding with file, line, and the failure scenario. Note the total found vs shown. ' +
-  'Correctness issues (A/B/C) come first, then cleanup (D/E/F), then altitude (G).\\n\\n' +
+  'You are a senior code reviewer writing the final report. Below are the verified findings ' +
+  'from a structured, multi-angle code review (already ranked by severity). Write a concise ' +
+  'markdown report: one paragraph per finding with file, line, category, severity, and the ' +
+  'failure scenario. Group findings by severity (Critical/High first, then Medium, then Low). ' +
+  'Note the total found vs shown.\\n\\n' +
   'FINDINGS JSON:\\n' + JSON.stringify(top, null, 2),
   { label: 'synthesis', tier: 'big' }
 )
 
-return { total: allCandidates.length, surviving: surviving.length, findings: top, report: synthesis, diffTruncated }`;
+return {
+  total: uniqueFindings.length,
+  surviving: surviving.length,
+  findings: top,
+  report: synthesis,
+  bySeverity: {
+    critical: surviving.filter(f => f.severity === 'critical').length,
+    high: surviving.filter(f => f.severity === 'high').length,
+    medium: surviving.filter(f => f.severity === 'medium').length,
+    low: surviving.filter(f => f.severity === 'low').length,
+  },
+  byCategory: {
+    bug: surviving.filter(f => f.category === 'bug').length,
+    security: surviving.filter(f => f.category === 'security').length,
+    performance: surviving.filter(f => f.category === 'performance').length,
+    maintainability: surviving.filter(f => f.category === 'maintainability').length,
+    test: surviving.filter(f => f.category === 'test').length,
+    style: surviving.filter(f => f.category === 'style').length,
+    documentation: surviving.filter(f => f.category === 'documentation').length,
+    other: surviving.filter(f => f.category === 'other').length,
+  },
+}`;
 }

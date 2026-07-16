@@ -1,0 +1,27 @@
+{
+  "rules": [
+    {
+      "path": "src/auth/**/*.ts",
+      "rule": "All new endpoints must validate JWT, enforce rate limiting, and never log secrets."
+    },
+    {
+      "path": "src/payment/**/*.ts",
+      "rule": "Check for: idempotency on retry, currency rounding correctness, no floating-point arithmetic on money, and webhook signature verification."
+    },
+    {
+      "path": "**/*handler*.go",
+      "rule": "Every handler must check all error returns, never panic, and bound all external payloads.",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/migrations/*.sql",
+      "rule": "Backfill migrations must be batched. Schema locks must not block the hot path. Add CONCURRENTLY for Postgres indexes.",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/Dockerfile*",
+      "rule": "Must run as non-root, use a pinned base image tag, and have a .dockerignore.",
+      "merge_system_rule": true
+    }
+  ]
+}
