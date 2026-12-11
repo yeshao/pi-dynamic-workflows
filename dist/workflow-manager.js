@@ -27,8 +27,21 @@ export class WorkflowManager extends EventEmitter {
     defaultAgentTimeoutMs;
     defaultAgentRetries;
     persistAgentSessions;
+    /** RunIds with an execution that has not settled yet (guards resume vs abort). */
+    inflightRuns = new Set();
+    /**
+     * Per-run ExecOptions captured at start. Custom tool definitions carry
+     * functions, so they cannot round-trip through the JSON persisted state;
+     * keeping them here preserves a run's tool set across an in-process resume.
+     */
+    execOptions = new Map();
     constructor(options = {}) {
         super();
+        // Node throws ERR_UNHANDLED_ERROR when 'error' is emitted with no listener.
+        // The shipped extension registers one, but headless/direct embedders do
+        // not — without this sink, executeRun()'s catch would abort before its
+        // terminal persist and lease release.
+        this.on("error", () => { });
         this.cwd = options.cwd ?? process.cwd();
         this.concurrency = options.concurrency ?? 8;
         this.loadSavedWorkflow = options.loadSavedWorkflow;
@@ -68,6 +81,7 @@ export class WorkflowManager extends EventEmitter {
                     }
                 }
             }
+            this._invalidateListCache();
         }
         catch {
             // Recovery is best-effort; never let it block manager construction.
@@ -131,6 +145,7 @@ export class WorkflowManager extends EventEmitter {
             lease,
         };
         this.runs.set(runId, managed);
+        this.execOptions.set(runId, exec);
         this._invalidateListCache();
         try {
             // Persist initial state
@@ -175,6 +190,7 @@ export class WorkflowManager extends EventEmitter {
             throw new Error(`Could not acquire workflow run lease for ${managed.runId}`);
         managed.lease = lease;
         this.runs.set(managed.runId, managed);
+        this.execOptions.set(managed.runId, exec);
         this._invalidateListCache();
         // Persist the initial state immediately so listRuns()/the task panel can see
         // the run the moment it starts, not only after the first agent journals.
@@ -215,13 +231,30 @@ export class WorkflowManager extends EventEmitter {
         };
     }
     async executeRun(managed, script, args, exec = {}) {
-        const { resumeJournal, maxAgents, agentTimeoutMs, externalSignal, onProgress, tokenBudget, concurrency, agentRetries, confirm, tools: execTools, onPhase: execOnPhase, } = exec;
+        const { resumeJournal, maxAgents, agentTimeoutMs, externalSignal, onProgress, tokenBudget, initialTokenUsage, concurrency, agentRetries, confirm, tools: execTools, onPhase: execOnPhase, } = exec;
         const resolvedAgentTimeoutMs = agentTimeoutMs !== undefined
             ? agentTimeoutMs
             : this.defaultAgentTimeoutMs;
         const resolvedConcurrency = concurrency ?? this.concurrency;
         const resolvedAgentRetries = agentRetries ?? this.defaultAgentRetries;
         const progress = () => onProgress?.(managed.snapshot);
+        // Two concurrent agents may share a custom label (labels are recommended
+        // unique, not enforced), so attribute end/history events by the deterministic
+        // callIndex; fall back to the most recent running row for legacy events.
+        const findRunningAgent = (event) => {
+            const agents = managed.snapshot.agents;
+            if (event.callIndex != null) {
+                const byIndex = agents.find((a) => a.callIndex === event.callIndex);
+                if (byIndex)
+                    return byIndex;
+            }
+            for (let i = agents.length - 1; i >= 0; i--) {
+                if (agents[i].label === event.label && agents[i].status === "running") {
+                    return agents[i];
+                }
+            }
+            return undefined;
+        };
         // Per-run tools override: when the caller passed tools (e.g. web tools
         // for deep-research), build a dedicated agent runner scoped to this run.
         const resolvedAgent = execTools
@@ -241,8 +274,10 @@ export class WorkflowManager extends EventEmitter {
                 externalSignal.addEventListener("abort", () => managed.controller.abort(), { once: true });
         }
         try {
+            this.inflightRuns.add(managed.runId);
             const result = await runWorkflow(script, {
                 cwd: this.cwd,
+                runId: managed.runId,
                 args,
                 agent: resolvedAgent,
                 mainModel: this.mainModel,
@@ -254,6 +289,7 @@ export class WorkflowManager extends EventEmitter {
                 maxAgents,
                 agentTimeoutMs: resolvedAgentTimeoutMs,
                 tokenBudget,
+                initialTokenUsage,
                 confirm,
                 loadSavedWorkflow: this.loadSavedWorkflow,
                 resumeJournal,
@@ -286,21 +322,14 @@ export class WorkflowManager extends EventEmitter {
                         prompt: event.prompt,
                         status: "running",
                         model: event.model,
+                        callIndex: event.callIndex,
                         startedAt: new Date(),
                     });
                     this.emit("agentStart", { runId: managed.runId, ...event });
                     progress();
                 },
                 onAgentEnd: (event) => {
-                    const agents = managed.snapshot.agents;
-                    let agent;
-                    for (let i = agents.length - 1; i >= 0; i--) {
-                        if (agents[i].label === event.label &&
-                            agents[i].status === "running") {
-                            agent = agents[i];
-                            break;
-                        }
-                    }
+                    const agent = findRunningAgent(event);
                     if (agent) {
                         agent.endedAt = new Date();
                         agent.status = event.result === null ? "error" : "done";
@@ -316,15 +345,7 @@ export class WorkflowManager extends EventEmitter {
                     progress();
                 },
                 onAgentHistory: (event) => {
-                    const agents = managed.snapshot.agents;
-                    let agent;
-                    for (let i = agents.length - 1; i >= 0; i--) {
-                        if (agents[i].label === event.label &&
-                            agents[i].status === "running") {
-                            agent = agents[i];
-                            break;
-                        }
-                    }
+                    const agent = findRunningAgent(event);
                     if (agent) {
                         agent.history = event.history;
                     }
@@ -340,9 +361,6 @@ export class WorkflowManager extends EventEmitter {
             managed.status = "completed";
             managed.result = result;
             this.emit("complete", { runId: managed.runId, result });
-            // Persist final state
-            this.persistRun(managed, true);
-            this.releaseRunLease(managed);
             return result;
         }
         catch (error) {
@@ -378,10 +396,16 @@ export class WorkflowManager extends EventEmitter {
             else {
                 this.emit("error", { runId: managed.runId, error: workflowError });
             }
-            // Persist final state
+            throw workflowError;
+        }
+        finally {
+            // Terminal persist + lease release always run — including when an
+            // emit() listener throws. The lease stays held until the aborted
+            // execution settles, so resume() cannot start a second execution of
+            // the same runId that the first one would then overwrite.
             this.persistRun(managed, true);
             this.releaseRunLease(managed);
-            throw workflowError;
+            this.inflightRuns.delete(managed.runId);
         }
     }
     releaseRunLease(managed) {
@@ -439,6 +463,7 @@ export class WorkflowManager extends EventEmitter {
     }
     /** Pure projection of a live managed run onto its persisted shape. */
     _buildPersistedState(managed) {
+        const exec = this.execOptions.get(managed.runId);
         return {
             runId: managed.runId,
             workflowName: managed.snapshot.name,
@@ -449,6 +474,15 @@ export class WorkflowManager extends EventEmitter {
             sessionId: this.sessionId,
             journal: managed.journal,
             status: managed.status,
+            exec: exec
+                ? {
+                    maxAgents: exec.maxAgents,
+                    agentTimeoutMs: exec.agentTimeoutMs,
+                    tokenBudget: exec.tokenBudget,
+                    concurrency: exec.concurrency,
+                    agentRetries: exec.agentRetries,
+                }
+                : undefined,
             pauseReason: managed.status === "paused" &&
                 managed.error?.code === WorkflowErrorCode.PROVIDER_USAGE_LIMIT
                 ? "usage_limit"
@@ -495,7 +529,8 @@ export class WorkflowManager extends EventEmitter {
         managed.status = "paused";
         this.emit("paused", { runId });
         this.persistRun(managed, true);
-        this.releaseRunLease(managed);
+        // The lease stays held until executeRun() settles (see its finally), so a
+        // resume racing the abort cannot start a second execution immediately.
         return true;
     }
     /**
@@ -503,12 +538,15 @@ export class WorkflowManager extends EventEmitter {
      * and run the rest live. Returns false if there is nothing resumable.
      */
     async resume(runId) {
-        // Guard: refuse to resume a run that is already running, or one that was
-        // intentionally aborted (pause/stop/Esc). Paused and failed runs can restart.
+        // Guard: refuse to resume a run that is already running, one whose previous
+        // execution is still settling after an abort (pause/stop/Esc), or one that
+        // was intentionally aborted. Paused and failed runs can restart.
         const active = this.runs.get(runId);
         if (active?.status === "running")
             return false;
         if (active?.status === "aborted")
+            return false;
+        if (this.inflightRuns.has(runId))
             return false;
         const persisted = this.persistence.load(runId);
         if (!persisted?.script ||
@@ -543,11 +581,27 @@ export class WorkflowManager extends EventEmitter {
         this.runs.set(runId, managed);
         this._invalidateListCache();
         const resumeJournal = new Map((persisted.journal ?? []).map((e) => [e.index, e]));
+        // Replay the options captured at start. Tool definitions live only in
+        // memory (functions don't survive JSON), so prefer the in-process copy;
+        // the persisted serializable subset fills gaps after a process restart.
+        // Callbacks and signals are deliberately NOT replayed — they belong to
+        // the old turn and an aborted externalSignal would kill the resumed run.
+        const storedExec = this.execOptions.get(runId);
+        const exec = {
+            tools: storedExec?.tools,
+            maxAgents: storedExec?.maxAgents ?? persisted.exec?.maxAgents,
+            agentTimeoutMs: storedExec?.agentTimeoutMs ?? persisted.exec?.agentTimeoutMs,
+            tokenBudget: storedExec?.tokenBudget ?? persisted.exec?.tokenBudget,
+            // Seed spend accrued before the resume so the run-wide budget holds.
+            initialTokenUsage: persisted.tokenUsage,
+            concurrency: storedExec?.concurrency ?? persisted.exec?.concurrency,
+            agentRetries: storedExec?.agentRetries ?? persisted.exec?.agentRetries,
+            resumeJournal,
+        };
+        this.execOptions.set(runId, exec);
         this.emit("resumed", { runId });
         // Run in the background; executeRun records status/errors on the managed run.
-        void this.executeRun(managed, persisted.script, persisted.args, {
-            resumeJournal,
-        }).catch(() => { });
+        void this.executeRun(managed, persisted.script, persisted.args, exec).catch(() => { });
         return true;
     }
     /**
@@ -562,7 +616,7 @@ export class WorkflowManager extends EventEmitter {
         managed.status = "aborted";
         this.emit("stopped", { runId });
         this.persistRun(managed, true);
-        this.releaseRunLease(managed);
+        // Lease is released by executeRun()'s finally once this execution settles.
         return true;
     }
     /**
@@ -585,7 +639,15 @@ export class WorkflowManager extends EventEmitter {
     listRuns() {
         if (this._runListCache === null)
             this._runListCache = this.persistence.list();
-        const all = this._runListCache;
+        // Overlay live runs so a run tracked in memory reflects its current status
+        // even when the cached disk list still shows it as running. The cache is
+        // intentionally not invalidated on every save; this merge keeps direct
+        // listRuns() consumers (/workflows list) correct without re-reading files.
+        const byId = new Map(this._runListCache.map((r) => [r.runId, r]));
+        for (const live of this.runs.values()) {
+            byId.set(live.runId, this._buildPersistedState(live));
+        }
+        const all = [...byId.values()];
         return this.sessionId
             ? all.filter((r) => r.sessionId === this.sessionId)
             : all;
@@ -632,13 +694,19 @@ export class WorkflowManager extends EventEmitter {
         return this.runs.get(runId)?.snapshot ?? null;
     }
     /**
-     * Delete a persisted run.
+     * Delete a persisted run. Refuses while the run's execution is still
+     * settling: executeRun()'s finally persists terminal state, which would
+     * resurrect a deleted run (and releasing the lease early would let a second
+     * execution start while the first is still winding down).
      */
     deleteRun(runId) {
         const managed = this.runs.get(runId);
+        if (managed?.status === "running" || this.inflightRuns.has(runId))
+            return false;
         if (managed)
             this.releaseRunLease(managed);
         this.runs.delete(runId);
+        this.execOptions.delete(runId);
         this._invalidateListCache();
         return this.persistence.delete(runId);
     }

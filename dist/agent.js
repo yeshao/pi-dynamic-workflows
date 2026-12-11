@@ -1,36 +1,84 @@
 import { randomUUID } from "node:crypto";
 import { unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { AuthStorage, createAgentSession, createCodingTools, getAgentDir, ModelRegistry, SessionManager, SettingsManager, } from "@earendil-works/pi-coding-agent";
+import { AuthStorage, createAgentSession, createCodingTools, createLocalBashOperations, getAgentDir, ModelRegistry, SessionManager, SettingsManager, } from "@earendil-works/pi-coding-agent";
 import { Check, Convert } from "typebox/value";
 import { compactAgentHistory } from "./agent-history.js";
 import { applyToolPolicy } from "./agent-registry.js";
+import { DEFAULT_BASH_TIMEOUT_SECONDS } from "./config.js";
 import { classifyProviderLimit, WorkflowError, WorkflowErrorCode } from "./errors.js";
 import { canonicalModelSpec, resolveModelSpecWithThinking } from "./model-spec.js";
 import { loadModelTierConfig, resolveTierModel } from "./model-tier-config.js";
 import { createStructuredOutputTool } from "./structured-output.js";
 /**
- * Find a JSON object/array in free-form text: a fenced ```json block if present,
- * else the first balanced {...} or [...]. Best-effort (the schema check is the
- * real gate). Returns the raw JSON string, or undefined when none is found.
+ * Bash operations that inject a default per-call timeout. The SDK kills the
+ * child process tree when the timeout expires, so one command that never
+ * returns cannot hang the whole workflow run. An agent can still override the
+ * timeout per call.
  */
-function findJsonBlock(text) {
+export function withDefaultBashTimeout(operations, defaultTimeoutSeconds = DEFAULT_BASH_TIMEOUT_SECONDS) {
+    return {
+        exec: (command, cwd, options) => operations.exec(command, cwd, {
+            ...options,
+            timeout: options.timeout ?? defaultTimeoutSeconds,
+        }),
+    };
+}
+/** Coding tools for a workflow subagent, with a bounded default bash timeout. */
+export function createWorkflowCodingTools(cwd, defaultBashTimeoutSeconds = DEFAULT_BASH_TIMEOUT_SECONDS) {
+    return createCodingTools(cwd, {
+        bash: {
+            operations: withDefaultBashTimeout(createLocalBashOperations(), defaultBashTimeoutSeconds),
+        },
+    });
+}
+/**
+ * Collect candidate JSON blocks from free-form text: a fenced ```json block if
+ * present, plus every balanced {...} or [...] span. Best-effort (the schema
+ * check is the real gate). Multiple candidates are returned because prose may
+ * contain a markdown link `[x](url)` or bracketed note `[1]` before the JSON —
+ * stopping at the first opener would shadow a valid block later in the text.
+ * The scanner is string-aware: braces/brackets inside quoted JSON string values
+ * (and escaped quotes) do not affect nesting, so `{"url": "a}b"}` is not
+ * truncated at the `}` inside the string.
+ */
+function findJsonBlocks(text) {
+    const blocks = [];
     const fence = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
     if (fence?.[1])
-        return fence[1].trim();
-    const start = text.search(/[{[]/);
-    if (start === -1)
-        return undefined;
-    const open = text[start];
-    const close = open === "{" ? "}" : "]";
-    let depth = 0;
-    for (let i = start; i < text.length; i++) {
-        if (text[i] === open)
-            depth++;
-        else if (text[i] === close && --depth === 0)
-            return text.slice(start, i + 1);
+        blocks.push(fence[1].trim());
+    for (let start = 0; start < text.length; start++) {
+        const open = text[start];
+        if (open !== "{" && open !== "[")
+            continue;
+        const close = open === "{" ? "}" : "]";
+        let depth = 0;
+        let inString = false;
+        let escaped = false;
+        for (let i = start; i < text.length; i++) {
+            const ch = text[i];
+            if (inString) {
+                if (escaped)
+                    escaped = false;
+                else if (ch === "\\")
+                    escaped = true;
+                else if (ch === '"')
+                    inString = false;
+                continue;
+            }
+            if (ch === '"') {
+                inString = true;
+                continue;
+            }
+            if (ch === open)
+                depth++;
+            else if (ch === close && --depth === 0) {
+                blocks.push(text.slice(start, i + 1));
+                break;
+            }
+        }
     }
-    return undefined;
+    return blocks;
 }
 /**
  * Last-resort structured-output recovery: extract a JSON block from prose, coerce
@@ -38,23 +86,22 @@ function findJsonBlock(text) {
  * — returns undefined unless the parsed value genuinely satisfies the schema.
  */
 export function extractValidated(text, schema) {
-    const json = findJsonBlock(text);
-    if (json === undefined)
-        return undefined;
-    let parsed;
-    try {
-        parsed = JSON.parse(json);
-    }
-    catch {
-        return undefined;
-    }
-    try {
-        const converted = Convert(schema, parsed);
-        if (Check(schema, converted))
-            return converted;
-    }
-    catch {
-        // typebox can throw on exotic schemas; treat as no match.
+    for (const json of findJsonBlocks(text)) {
+        let parsed;
+        try {
+            parsed = JSON.parse(json);
+        }
+        catch {
+            continue;
+        }
+        try {
+            const converted = Convert(schema, parsed);
+            if (Check(schema, converted))
+                return converted;
+        }
+        catch {
+            // typebox can throw on exotic schemas; treat as no match.
+        }
     }
     return undefined;
 }
@@ -188,7 +235,7 @@ export class WorkflowAgent {
     registry;
     constructor(options = {}) {
         this.cwd = options.cwd ?? process.cwd();
-        this.baseTools = options.tools ?? createCodingTools(this.cwd);
+        this.baseTools = options.tools ?? createWorkflowCodingTools(this.cwd);
         this.sessionOptions = options.session ?? {};
         this.persistAgentSessions = options.persistAgentSessions ?? false;
         this.instructions = options.instructions;
@@ -253,7 +300,7 @@ export class WorkflowAgent {
         // Per-call cwd (e.g. a worktree) needs coding tools bound to that directory,
         // since tools capture their cwd at construction and can't be relocated.
         const runCwd = options.cwd ?? this.cwd;
-        const baseTools = runCwd === this.cwd ? this.baseTools : createCodingTools(runCwd);
+        const baseTools = runCwd === this.cwd ? this.baseTools : createWorkflowCodingTools(runCwd);
         // Apply the agentType tool policy BEFORE adding structured_output, so a
         // restrictive allowlist never strips the schema tool.
         const customTools = applyToolPolicy([...baseTools, ...(options.tools ?? [])], options.toolNames, options.disallowedToolNames);

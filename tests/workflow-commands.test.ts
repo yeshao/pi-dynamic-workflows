@@ -1,23 +1,30 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { registerWorkflowCommands } from "../src/workflow-commands.js";
+import type { WorkflowManager } from "../src/workflow-manager.js";
+import { makeCommandRegistryPi, makeNotifyCtx } from "./helpers/mock-pi.js";
 
-test("plan directive includes goal and two-phase instructions", () => {
-	// Simulate the plan directive construction from workflow-commands.ts
+// Regression: this test used to rebuild the plan directive as a local string
+// and assert on that copy, so it could never fail against the real handler.
+// It now registers the command and invokes the actual /workflows plan path.
+
+test("plan directive includes goal and two-phase instructions", async () => {
+	const { pi, commands, sent } = makeCommandRegistryPi();
+	const { ctx } = makeNotifyCtx();
+	registerWorkflowCommands(pi, {} as unknown as WorkflowManager);
+
+	const handler = commands.find((c) => c.name === "workflows")?.handler;
+	assert.ok(handler, "workflows command should be registered");
+
 	const goal = "Refactor auth to use JWT";
-	const planDirective = [
-		"## Plan-then-execute workflow",
-		"",
-		`Goal: ${goal}`,
-		"",
-		"First, use the `subagent` tool with role: 'planner' to decompose this goal into a structured implementation plan. The planner should return: { summary, steps[], risks[], estimatedAgents }",
-		"",
-		"Then, use the `workflow` tool to write and execute a workflow script based on that plan. Map each plan step to one or more agent() calls. Tag agents by tier (small/medium/big) based on the plan's estimates.",
-	].join("\n");
+	await handler(`plan ${goal}`, ctx);
 
-	assert.ok(planDirective.includes("Plan-then-execute workflow"));
-	assert.ok(planDirective.includes("Goal: Refactor auth to use JWT"));
-	assert.ok(planDirective.includes("subagent"));
-	assert.ok(planDirective.includes("planner"));
-	assert.ok(planDirective.includes("workflow"));
-	assert.ok(planDirective.includes("tier"));
+	const plan = sent.find((m) => m.customType === "workflow-plan");
+	assert.ok(plan, "plan handler should send a workflow-plan message");
+	assert.ok(plan.content?.includes("Plan-then-execute workflow"));
+	assert.ok(plan.content?.includes(`Goal: ${goal}`));
+	assert.ok(plan.content?.includes("subagent"));
+	assert.ok(plan.content?.includes("planner"));
+	assert.ok(plan.content?.includes("workflow"));
+	assert.ok(plan.content?.includes("tier"));
 });

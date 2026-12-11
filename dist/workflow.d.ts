@@ -65,6 +65,19 @@ export interface WorkflowRunOptions extends WorkflowAgentOptions {
     /** Retry attempts after a recoverable agent failure. Default 0. */
     agentRetries?: number;
     tokenBudget?: number | null;
+    /**
+     * Resume: token usage already spent by the previous execution. Seeded into
+     * the shared runtime so tokenBudget stays a hard run-wide cap across resume
+     * instead of restarting from zero.
+     */
+    initialTokenUsage?: {
+        input: number;
+        output: number;
+        total: number;
+        cost?: number;
+        cacheRead?: number;
+        cacheWrite?: number;
+    };
     signal?: AbortSignal;
     /** Maximum number of agents allowed in this run. Default: 1000 */
     maxAgents?: number;
@@ -103,10 +116,12 @@ export interface WorkflowRunOptions extends WorkflowAgentOptions {
         phase?: string;
         prompt: string;
         model?: string;
+        callIndex?: number;
     }) => void;
     onAgentEnd?: (event: {
         label: string;
         phase?: string;
+        callIndex?: number;
         result: unknown;
         tokens?: number;
         worktree?: string;
@@ -118,6 +133,7 @@ export interface WorkflowRunOptions extends WorkflowAgentOptions {
     onAgentHistory?: (event: {
         label: string;
         phase?: string;
+        callIndex?: number;
         history: AgentHistoryEntry[];
     }) => void;
     onTokenUsage?: (usage: {

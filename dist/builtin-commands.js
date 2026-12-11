@@ -9,8 +9,10 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createCodingTools, } from "@earendil-works/pi-coding-agent";
 import { generateAdversarialReviewWorkflow, generateMultiPerspectiveWorkflow, } from "./adversarial-review.js";
-import { generateCodeReviewWorkflow, MAX_DIFF_CHARS } from "./code-review.js";
+import { generateCodeReviewWorkflow } from "./code-review.js";
 import { generateCodebaseAuditWorkflow, generateDeepResearchWorkflow, } from "./deep-research.js";
+import { filterReviewableFiles, parsePerFileDiffs } from "./diff-parser.js";
+import { resolveRulesForFiles } from "./review-rules.js";
 import { createWebTools } from "./web-tools.js";
 const execFileAsync = promisify(execFile);
 /**
@@ -90,7 +92,7 @@ export function registerBuiltinWorkflows(pi, opts) {
     }
     if (!alreadyRegistered(pi, "code-review")) {
         pi.registerCommand("code-review", {
-            description: "Multi-angle parallel code review: 7 specialized finders (correctness, reuse, simplification, efficiency, altitude) + verify pass → ranked findings",
+            description: "Structured multi-angle code review with per-file rule targeting, verified findings (category + severity), and ranked report",
             async handler(args, ctx) {
                 const input = args.trim();
                 let diffSource = "git diff HEAD";
@@ -109,15 +111,15 @@ export function registerBuiltinWorkflows(pi, opts) {
                         ];
                         diff = "";
                         diffSource = "git diff HEAD";
-                        for (const args of diffCandidates) {
+                        for (const candidateArgs of diffCandidates) {
                             try {
-                                const { stdout } = await execFileAsync("git", args, {
+                                const { stdout } = await execFileAsync("git", candidateArgs, {
                                     cwd,
                                     maxBuffer: DIFF_EXEC_MAX_BUFFER,
                                 });
                                 if (stdout.trim()) {
                                     diff = stdout;
-                                    diffSource = `git ${args.join(" ")}`;
+                                    diffSource = `git ${candidateArgs.join(" ")}`;
                                     break;
                                 }
                             }
@@ -175,18 +177,46 @@ export function registerBuiltinWorkflows(pi, opts) {
                     }
                     return ctx.ui.notify(`Failed to get diff (${diffSource}): ${err instanceof Error ? err.message : err}`, "error");
                 }
-                // The workflow itself also caps prompt size (MAX_DIFF_CHARS), but truncating
-                // here lets us tell the user clearly rather than have it happen silently deep
-                // inside the generated script.
-                const originalLength = diff.length;
-                if (originalLength > MAX_DIFF_CHARS) {
-                    diff = diff.slice(0, MAX_DIFF_CHARS);
-                    ctx.ui.notify(`Diff is ${originalLength.toLocaleString()} characters — truncated to the first ` +
-                        `${MAX_DIFF_CHARS.toLocaleString()} for the review. Findings past the cut are not covered.`, "warning");
+                // ── Per-file diff parsing + rule resolution (deterministic) ─────────
+                // Inspired by OCR's deterministic engineering layer: parse the diff into
+                // per-file chunks, filter out untestable files, resolve the review rule
+                // for each file (4-layer priority chain), and group files sharing the
+                // same rule so a single reviewer covers them with a focused checklist.
+                const allFiles = parsePerFileDiffs(diff);
+                const reviewable = filterReviewableFiles(allFiles);
+                if (reviewable.length === 0) {
+                    return ctx.ui.notify(`No reviewable files in diff from ${diffSource} (after filtering tests/generated/vendor).`, "warning");
                 }
+                // Resolve rules per file and group files by their matched instruction.
+                const resolvedMap = resolveRulesForFiles(reviewable.map((f) => f.path), undefined, cwd);
+                const groups = new Map();
+                for (const fileDiff of reviewable) {
+                    const resolved = resolvedMap.get(fileDiff.path);
+                    if (!resolved)
+                        continue;
+                    const key = resolved.instruction;
+                    const existing = groups.get(key);
+                    if (existing) {
+                        existing.files.push(fileDiff.path);
+                        existing.perFileDiffs[fileDiff.path] = fileDiff.diff;
+                    }
+                    else {
+                        groups.set(key, {
+                            instruction: resolved.instruction,
+                            layer: resolved.layer,
+                            files: [fileDiff.path],
+                            perFileDiffs: { [fileDiff.path]: fileDiff.diff },
+                        });
+                    }
+                }
+                const fileGroups = [...groups.values()];
+                ctx.ui.notify(`Reviewing ${reviewable.length} file${reviewable.length === 1 ? "" : "s"} ` +
+                    `in ${fileGroups.length} rule-group${fileGroups.length === 1 ? "" : "s"} ` +
+                    `(from ${diffSource}).`, "info");
+                // ── Start the workflow in the background ────────────────────────────
                 let runId;
                 try {
-                    ({ runId } = manager.startInBackground(generateCodeReviewWorkflow(), { diff, diffSource }, {
+                    ({ runId } = manager.startInBackground(generateCodeReviewWorkflow(), { fileGroups, diffSource }, {
                         tools: createCodingTools(cwd),
                         onPhase: (title) => ctx.ui.setStatus("code-review", `review: ${title}`),
                     }));
@@ -194,7 +224,7 @@ export function registerBuiltinWorkflows(pi, opts) {
                 catch (err) {
                     return ctx.ui.notify(`Failed to start /code-review: ${err instanceof Error ? err.message : String(err)}`, "error");
                 }
-                ctx.ui.notify(`Reviewing diff (${diffSource}) — 7 finder angles in parallel (run ${runId}). Result will appear when done.`, "info");
+                ctx.ui.notify(`Code review started (run ${runId}). ${fileGroups.length} parallel reviewer${fileGroups.length === 1 ? "" : "s"} — result will appear when done.`, "info");
             },
         });
     }

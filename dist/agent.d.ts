@@ -1,8 +1,17 @@
-import { type CreateAgentSessionOptions, ModelRegistry, type ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { type BashOperations, type CreateAgentSessionOptions, createCodingTools, ModelRegistry, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { Static, TSchema } from "typebox";
 import { type AgentHistoryEntry } from "./agent-history.js";
 import { type ModelTierConfig } from "./model-tier-config.js";
 import { type StructuredOutputCapture } from "./structured-output.js";
+/**
+ * Bash operations that inject a default per-call timeout. The SDK kills the
+ * child process tree when the timeout expires, so one command that never
+ * returns cannot hang the whole workflow run. An agent can still override the
+ * timeout per call.
+ */
+export declare function withDefaultBashTimeout(operations: BashOperations, defaultTimeoutSeconds?: number): BashOperations;
+/** Coding tools for a workflow subagent, with a bounded default bash timeout. */
+export declare function createWorkflowCodingTools(cwd: string, defaultBashTimeoutSeconds?: number): ReturnType<typeof createCodingTools>;
 /**
  * Last-resort structured-output recovery: extract a JSON block from prose, coerce
  * it toward the schema, and accept it only if it then validates. Never fabricates

@@ -8,24 +8,48 @@ import {
 	resolveRulesForFiles,
 } from "../src/review-rules.js";
 
+// Force resolution to ignore any ambient ~/.pi/review-rules.json (and project
+// config) so the system-default assertions below are hermetic on dev machines.
+// Empty (non-null) files are required: `opts?.userRules ?? getUserRuleFile()`
+// treats null as absent and would read the ambient user file.
+const NO_AMBIENT = {
+	projectRules: { rules: [] },
+	userRules: { rules: [] },
+};
+
 // ---------------------------------------------------------------------------
 // resolveRuleForFile — four-layer priority chain
 // ---------------------------------------------------------------------------
 
 test("resolveRuleForFile: system rule matches .ts files by default", () => {
-	const resolved = resolveRuleForFile("src/index.ts");
+	const resolved = resolveRuleForFile(
+		"src/index.ts",
+		undefined,
+		undefined,
+		NO_AMBIENT,
+	);
 	assert.equal(resolved.layer, "system");
 	assert.ok(resolved.instruction.includes("null/undefined"));
 });
 
 test("resolveRuleForFile: system rule matches .py files by default", () => {
-	const resolved = resolveRuleForFile("app/main.py");
+	const resolved = resolveRuleForFile(
+		"app/main.py",
+		undefined,
+		undefined,
+		NO_AMBIENT,
+	);
 	assert.equal(resolved.layer, "system");
 	assert.ok(resolved.instruction.includes("exception handling"));
 });
 
 test("resolveRuleForFile: catch-all system rule for unknown extensions", () => {
-	const resolved = resolveRuleForFile("README");
+	const resolved = resolveRuleForFile(
+		"README",
+		undefined,
+		undefined,
+		NO_AMBIENT,
+	);
 	assert.equal(resolved.layer, "system");
 	assert.ok(resolved.instruction.includes("logic errors"));
 });
@@ -39,7 +63,12 @@ test("resolveRuleForFile: explicit rules override system rules", () => {
 			},
 		],
 	};
-	const resolved = resolveRuleForFile("src/index.ts", explicit);
+	const resolved = resolveRuleForFile(
+		"src/index.ts",
+		explicit,
+		undefined,
+		NO_AMBIENT,
+	);
 	assert.equal(resolved.layer, "explicit");
 	assert.equal(resolved.instruction, "EXPLICIT RULE");
 });
@@ -49,7 +78,12 @@ test("resolveRuleForFile: explicit rules take priority over project/user", () =>
 		rules: [{ path: "**/*.ts", rule: "EXPLICIT" }],
 	};
 	// Even if project/user rules exist, explicit wins
-	const resolved = resolveRuleForFile("src/index.ts", explicit, "/tmp");
+	const resolved = resolveRuleForFile(
+		"src/index.ts",
+		explicit,
+		"/tmp",
+		NO_AMBIENT,
+	);
 	assert.equal(resolved.layer, "explicit");
 	assert.equal(resolved.instruction, "EXPLICIT");
 });
@@ -61,7 +95,12 @@ test("resolveRuleForFile: first matching rule in a layer wins", () => {
 			{ path: "src/index.ts", rule: "SECOND" },
 		],
 	};
-	const resolved = resolveRuleForFile("src/index.ts", explicit);
+	const resolved = resolveRuleForFile(
+		"src/index.ts",
+		explicit,
+		undefined,
+		NO_AMBIENT,
+	);
 	assert.equal(resolved.instruction, "FIRST");
 });
 
@@ -70,7 +109,12 @@ test("resolveRuleForFile: layer with rules but no match falls through to system"
 		rules: [{ path: "docs/*.md", rule: "DOC RULE" }],
 	};
 	// docs rule doesn't match .ts file — fall through to system
-	const resolved = resolveRuleForFile("src/index.ts", explicit);
+	const resolved = resolveRuleForFile(
+		"src/index.ts",
+		explicit,
+		undefined,
+		NO_AMBIENT,
+	);
 	assert.equal(resolved.layer, "system");
 });
 
@@ -86,7 +130,12 @@ test("resolveRuleForFile: highest layer with rules blocks lower layers (no casca
 	// layer in a unit test, so we verify the explicit layer alone falls
 	// through to system (the lower layer is irrelevant if the active one
 	// doesn't match).
-	const resolved = resolveRuleForFile("src/index.ts", explicit);
+	const resolved = resolveRuleForFile(
+		"src/index.ts",
+		explicit,
+		undefined,
+		NO_AMBIENT,
+	);
 	assert.equal(resolved.layer, "system");
 	assert.ok(!resolved.instruction.includes("DOC RULE"));
 });
@@ -101,7 +150,12 @@ test("resolveRuleForFile: merge_system_rule appends system instruction", () => {
 			},
 		],
 	};
-	const resolved = resolveRuleForFile("src/index.ts", explicit);
+	const resolved = resolveRuleForFile(
+		"src/index.ts",
+		explicit,
+		undefined,
+		NO_AMBIENT,
+	);
 	assert.equal(resolved.layer, "explicit");
 	assert.equal(resolved.merged, true);
 	assert.ok(resolved.instruction.includes("CUSTOM"));
@@ -118,7 +172,12 @@ test("resolveRuleForFile: merge_system_rule without specific system match uses c
 			},
 		],
 	};
-	const resolved = resolveRuleForFile("file.custom", explicit);
+	const resolved = resolveRuleForFile(
+		"file.custom",
+		explicit,
+		undefined,
+		NO_AMBIENT,
+	);
 	// The catch-all **/* system rule also matches, so it gets merged in
 	assert.ok(resolved.instruction.includes("CUSTOM ONLY"));
 	assert.ok(resolved.instruction.includes("logic errors"));
@@ -134,6 +193,7 @@ test("resolveRuleForFile: injected project rules are honored (no disk read)", ()
 	};
 	const resolved = resolveRuleForFile("src/index.ts", undefined, undefined, {
 		projectRules: injected,
+		userRules: { rules: [] },
 	});
 	assert.equal(resolved.layer, "project");
 	assert.equal(resolved.instruction, "INJECTED PROJECT RULE");
@@ -189,7 +249,12 @@ test("resolveRulesForFiles: passes injected rules through to each file", () => {
 // ---------------------------------------------------------------------------
 
 test("resolveRulesForFiles: resolves multiple files", () => {
-	const map = resolveRulesForFiles(["src/index.ts", "app/main.py"]);
+	const map = resolveRulesForFiles(
+		["src/index.ts", "app/main.py"],
+		undefined,
+		undefined,
+		NO_AMBIENT,
+	);
 	assert.equal(map.size, 2);
 	assert.ok(map.has("src/index.ts"));
 	assert.ok(map.has("app/main.py"));
@@ -205,7 +270,12 @@ test("resolveRulesForFiles: returns empty map for empty input", () => {
 // ---------------------------------------------------------------------------
 
 test("groupFilesByRule: groups files with the same system rule", () => {
-	const groups = groupFilesByRule(["src/a.ts", "src/b.ts", "app/main.py"]);
+	const groups = groupFilesByRule(
+		["src/a.ts", "src/b.ts", "app/main.py"],
+		undefined,
+		undefined,
+		NO_AMBIENT,
+	);
 	// .ts files share one rule, .py files share another
 	assert.equal(groups.length, 2);
 

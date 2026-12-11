@@ -30,38 +30,38 @@ const COMMANDS = [
 ] as const;
 
 for (const name of COMMANDS) {
-	test(`/${name} handler notifies error when startInBackground throws`, async () => {
-		const { pi, commands } = makeCommandRegistryPi();
-		const manager = makeThrowingManager();
-		registerBuiltinWorkflows(pi, { cwd: "/tmp", manager });
+	// code-review needs a real git diff to reach startInBackground(); with no
+	// diff it returns early, so running this case would silently execute none of
+	// its assertions while still counting as passed. Skip it explicitly so the
+	// gap is visible instead of green.
+	test(
+		`/${name} handler notifies error when startInBackground throws`,
+		{ skip: name === "code-review" ? "needs a real diff to reach startInBackground" : false },
+		async () => {
+			const { pi, commands } = makeCommandRegistryPi();
+			const manager = makeThrowingManager();
+			registerBuiltinWorkflows(pi, { cwd: "/tmp", manager });
 
-		const handler = commands.find((c) => c.name === name)?.handler;
-		assert.ok(handler, `${name} handler should be registered`);
+			const handler = commands.find((c) => c.name === name)?.handler;
+			assert.ok(handler, `${name} handler should be registered`);
 
-		// Each command needs valid args to get past its input-validation guard
-		// and reach the startInBackground() call. code-review needs a real diff,
-		// which we can't provide in a unit test — it returns early on empty diff,
-		// so it never reaches startInBackground. Skip the throw test for it.
-		if (name === "code-review") {
-			return;
-		}
+			const args =
+				name === "codebase-audit" ? "src/ check-a check-b" : "some topic";
+			const { ctx, notified } = makeNotifyCtx();
+			await handler(args, ctx);
 
-		const args =
-			name === "codebase-audit" ? "src/ check-a check-b" : "some topic";
-		const { ctx, notified } = makeNotifyCtx();
-		await handler(args, ctx);
-
-		// The handler must catch the throw and notify the user with an error —
-		// not let it propagate as an unhandled rejection.
-		assert.ok(
-			notified.some((n) => n.type === "error"),
-			`/${name} should notify on error when startInBackground throws`,
-		);
-		assert.ok(
-			notified.some((n) => n.message.includes("Failed to start")),
-			`/${name} error message should mention "Failed to start"`,
-		);
-	});
+			// The handler must catch the throw and notify the user with an error —
+			// not let it propagate as an unhandled rejection.
+			assert.ok(
+				notified.some((n) => n.type === "error"),
+				`/${name} should notify on error when startInBackground throws`,
+			);
+			assert.ok(
+				notified.some((n) => n.message.includes("Failed to start")),
+				`/${name} error message should mention "Failed to start"`,
+			);
+		},
+	);
 }
 
 test("deep-research handler surfaces the command name in the error message", async () => {

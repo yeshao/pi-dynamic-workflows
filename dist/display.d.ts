@@ -20,6 +20,9 @@ export interface WorkflowAgentSnapshot {
     model?: string;
     /** Wall-clock when this agent started running (set by onAgentStart). */
     startedAt?: Date;
+    /** Deterministic call index of the agent() call (set by onAgentStart), used to
+     * attribute end/history events when labels are duplicated. */
+    callIndex?: number;
     /** Wall-clock when this agent finished (set by onAgentEnd). */
     endedAt?: Date;
 }

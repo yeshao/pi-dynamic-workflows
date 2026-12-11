@@ -45,6 +45,15 @@ export interface ExecOptions {
     onProgress?: (snapshot: WorkflowSnapshot) => void;
     /** Hard token budget for this run; once spent reaches it, agent() throws. */
     tokenBudget?: number | null;
+    /** Resume: token usage already spent before this execution. */
+    initialTokenUsage?: {
+        input: number;
+        output: number;
+        total: number;
+        cost?: number;
+        cacheRead?: number;
+        cacheWrite?: number;
+    };
     /** Max concurrent agents for this execution. */
     concurrency?: number;
     /** Retry attempts after recoverable agent failures for this execution. */
@@ -110,6 +119,14 @@ export declare class WorkflowManager extends EventEmitter {
     private defaultAgentTimeoutMs;
     private defaultAgentRetries;
     private persistAgentSessions;
+    /** RunIds with an execution that has not settled yet (guards resume vs abort). */
+    private inflightRuns;
+    /**
+     * Per-run ExecOptions captured at start. Custom tool definitions carry
+     * functions, so they cannot round-trip through the JSON persisted state;
+     * keeping them here preserves a run's tool set across an in-process resume.
+     */
+    private execOptions;
     constructor(options?: WorkflowManagerOptions);
     /** Bind the manager to the current pi session, so new runs are tagged with it and
      * the navigator/task-panel show only this session's runs (set on session_start). */
@@ -204,7 +221,10 @@ export declare class WorkflowManager extends EventEmitter {
      */
     getSnapshot(runId: string): WorkflowSnapshot | null;
     /**
-     * Delete a persisted run.
+     * Delete a persisted run. Refuses while the run's execution is still
+     * settling: executeRun()'s finally persists terminal state, which would
+     * resurrect a deleted run (and releasing the lease early would let a second
+     * execution start while the first is still winding down).
      */
     deleteRun(runId: string): boolean;
     /**

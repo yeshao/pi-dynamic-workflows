@@ -78,6 +78,19 @@ export interface WorkflowRunOptions extends WorkflowAgentOptions {
   /** Retry attempts after a recoverable agent failure. Default 0. */
   agentRetries?: number;
   tokenBudget?: number | null;
+  /**
+   * Resume: token usage already spent by the previous execution. Seeded into
+   * the shared runtime so tokenBudget stays a hard run-wide cap across resume
+   * instead of restarting from zero.
+   */
+  initialTokenUsage?: {
+    input: number;
+    output: number;
+    total: number;
+    cost?: number;
+    cacheRead?: number;
+    cacheWrite?: number;
+  };
   signal?: AbortSignal;
   /** Maximum number of agents allowed in this run. Default: 1000 */
   maxAgents?: number;
@@ -111,10 +124,11 @@ export interface WorkflowRunOptions extends WorkflowAgentOptions {
   confirm?: (promptText: string, options: CheckpointOptions) => Promise<unknown>;
   onLog?: (message: string) => void;
   onPhase?: (title: string) => void;
-  onAgentStart?: (event: { label: string; phase?: string; prompt: string; model?: string }) => void;
+  onAgentStart?: (event: { label: string; phase?: string; prompt: string; model?: string; callIndex?: number }) => void;
   onAgentEnd?: (event: {
     label: string;
     phase?: string;
+    callIndex?: number;
     result: unknown;
     tokens?: number;
     worktree?: string;
@@ -123,7 +137,7 @@ export interface WorkflowRunOptions extends WorkflowAgentOptions {
     errorCode?: WorkflowErrorCode;
     recoverable?: boolean;
   }) => void;
-  onAgentHistory?: (event: { label: string; phase?: string; history: AgentHistoryEntry[] }) => void;
+  onAgentHistory?: (event: { label: string; phase?: string; callIndex?: number; history: AgentHistoryEntry[] }) => void;
   onTokenUsage?: (usage: {
     input: number;
     output: number;
@@ -307,6 +321,20 @@ export async function runWorkflow<T = unknown>(
     tokenUsage: { input: 0, output: 0, total: 0, cost: 0, cacheRead: 0, cacheWrite: 0 },
     depth: 0,
   };
+  // Resume seeds the spend accrued by the previous execution. Without this the
+  // run-wide budget restarts at zero and a resumed run can spend it twice.
+  if (!options.sharedRuntime && options.initialTokenUsage) {
+    const prior = options.initialTokenUsage;
+    shared.tokenUsage = {
+      input: prior.input ?? 0,
+      output: prior.output ?? 0,
+      total: prior.total ?? 0,
+      cost: prior.cost ?? 0,
+      cacheRead: prior.cacheRead ?? 0,
+      cacheWrite: prior.cacheWrite ?? 0,
+    };
+    shared.spent = prior.total ?? 0;
+  }
   const limiter = shared.limiter;
 
   // One store instance per run; nested workflow() calls inherit the parent's store
@@ -436,8 +464,8 @@ export async function runWorkflow<T = unknown>(
     const hashMatches = cached != null && cached.hash === callHash;
     const cachedEmptyOutput = hashMatches && isEmptyTextAgentResult(cached.result, agentOptions.schema);
     if (hashMatches && !cachedEmptyOutput && callIndex < state.firstMiss) {
-      options.onAgentStart?.({ label, phase: assignedPhase, prompt, model: displayModel });
-      options.onAgentEnd?.({ label, phase: assignedPhase, result: cached.result, tokens: 0, model: displayModel });
+      options.onAgentStart?.({ label, phase: assignedPhase, prompt, model: displayModel, callIndex });
+      options.onAgentEnd?.({ label, phase: assignedPhase, result: cached.result, tokens: 0, model: displayModel, callIndex });
       // Apply this agent's write delta so live agents later in the run see a
       // consistent store. Additive apply preserves parallel-agent writes that
       // came from higher-callIndex agents finishing before this one.
@@ -453,7 +481,7 @@ export async function runWorkflow<T = unknown>(
       const retryAttempts = normalizeAgentRetries(agentOptions.retries ?? options.agentRetries ?? 0);
       const maxAttempts = retryAttempts + 1;
 
-      options.onAgentStart?.({ label, phase: assignedPhase, prompt, model: displayModel });
+      options.onAgentStart?.({ label, phase: assignedPhase, prompt, model: displayModel, callIndex });
 
       // Optional per-agent worktree isolation (deterministic name -> stable resume keys).
       // Precedence: explicit call-site isolation > agentDef isolation.
@@ -489,17 +517,21 @@ export async function runWorkflow<T = unknown>(
       try {
         for (let attempt = 1; attempt <= maxAttempts; attempt++) {
           usage = undefined;
+          const attemptController = new AbortController();
+          const onExternalAbort = () => attemptController.abort();
           try {
             throwIfAborted();
+            if (options.signal) options.signal.addEventListener("abort", onExternalAbort, { once: true });
 
-            // Run agent with timeout
+            // Run agent with timeout. On expiry, abort the subagent session so
+            // its in-flight tool subprocess tree is killed before the race settles.
             const result = await withTimeout(
               agentRunner.run(prompt, {
                 label,
                 // Identifiable name for persisted sessions (persistAgentSessions).
                 sessionName: `workflow:${runId} ${label}`,
                 schema: agentOptions.schema,
-                signal: options.signal,
+                signal: attemptController.signal,
                 instructions: buildAgentInstructions(assignedPhase, agentOptions, agentDef, resolvedIsolation),
                 model: modelSpec,
                 tier: agentOptions.tier,
@@ -523,11 +555,12 @@ export async function runWorkflow<T = unknown>(
                   usage = u;
                 },
                 onHistory: (history: AgentHistoryEntry[]) => {
-                  options.onAgentHistory?.({ label, phase: assignedPhase, history });
+                  options.onAgentHistory?.({ label, phase: assignedPhase, history, callIndex });
                 },
               }),
               timeout,
               label,
+              () => attemptController.abort(),
             );
 
             throwIfAborted();
@@ -548,6 +581,7 @@ export async function runWorkflow<T = unknown>(
             options.onAgentEnd?.({
               label,
               phase: assignedPhase,
+              callIndex,
               result,
               tokens,
               worktree: runCwd,
@@ -571,6 +605,7 @@ export async function runWorkflow<T = unknown>(
             options.onAgentEnd?.({
               label,
               phase: assignedPhase,
+              callIndex,
               result: null,
               tokens,
               worktree: runCwd,
@@ -587,6 +622,8 @@ export async function runWorkflow<T = unknown>(
               return null;
             }
             throw workflowError;
+          } finally {
+            if (options.signal) options.signal.removeEventListener("abort", onExternalAbort);
           }
         }
         return null;
@@ -674,6 +711,11 @@ export async function runWorkflow<T = unknown>(
         // A nested run is its own script; never reuse the parent's resume journal.
         resumeJournal: undefined,
         resumeFromRunId: undefined,
+        // The nested run's callSeq restarts at 0, so its journal entries would
+        // collide with the parent's indices (the manager keeps one entry per
+        // index, last write wins). A nested run is never resumed on its own, so
+        // it must not journal into the parent at all.
+        onAgentJournal: undefined,
         runId: `${runId}-nested${shared.depth}`,
         persistLogs: false,
       });
@@ -864,7 +906,12 @@ export async function runWorkflow<T = unknown>(
 
     let reply: unknown;
     if (options.confirm) {
-      reply = await options.confirm(promptText, checkpointOptions);
+      reply = await raceCheckpointConfirm(
+        options.confirm,
+        promptText,
+        checkpointOptions,
+        options.signal,
+      );
     } else if (checkpointOptions.headless === "abort") {
       throw new WorkflowError(
         `checkpoint "${promptText}" needs human input but none is available (headless run)`,
@@ -919,9 +966,6 @@ export async function runWorkflow<T = unknown>(
       log(`Logs persisted to ${logFile}`);
     }
 
-    // Emit final token usage
-    options.onTokenUsage?.(shared.tokenUsage);
-
     return {
       meta,
       result: result as T,
@@ -933,6 +977,9 @@ export async function runWorkflow<T = unknown>(
       tokenUsage: shared.tokenUsage,
     };
   } finally {
+    // Emit token usage on every terminal path — success, failure, pause/abort —
+    // so a persisted/resumed run keeps the spend accrued before the interruption.
+    options.onTokenUsage?.(shared.tokenUsage);
     // Dispose the store only when this run created it; nested runs inherit the
     // parent's store and must not tear it down while the parent is still running.
     if (!options.sharedStore) store.dispose();
@@ -1112,6 +1159,9 @@ function hashAgentCall(
     // this call's cached result on a later resume.
     agentDef: agentDefKey,
     schema: options.schema ?? null,
+    // Call-site isolation changes the agent's working directory (worktree), so it
+    // must invalidate the journal entry on resume.
+    isolation: options.isolation ?? null,
   });
   return createHash("sha256").update(identity).digest("hex");
 }
@@ -1156,13 +1206,25 @@ function normalizeAgentRetries(value: unknown): number {
 /**
  * Run a promise with a timeout.
  */
-async function withTimeout<T>(promise: Promise<T>, ms: number | null, label: string): Promise<T> {
+async function withTimeout<T>(
+  promise: Promise<T>,
+  ms: number | null,
+  label: string,
+  onTimeout?: () => void,
+): Promise<T> {
   if (ms === null) return promise;
 
   let timeoutId: NodeJS.Timeout | undefined;
 
   const timeoutPromise = new Promise<never>((_, reject) => {
     timeoutId = setTimeout(() => {
+      // Abort the work before settling the race: a timed-out agent must not be
+      // left running with an in-flight tool subprocess.
+      try {
+        onTimeout?.();
+      } catch {
+        // Never let an abort failure mask the timeout itself.
+      }
       reject(
         new WorkflowError(
           `Agent "${label}" timed out after ${ms}ms; raise or omit timeoutMs/agentTimeoutMs to allow longer runs`,
@@ -1177,5 +1239,65 @@ async function withTimeout<T>(promise: Promise<T>, ms: number | null, label: str
     return await Promise.race([promise, timeoutPromise]);
   } finally {
     if (timeoutId) clearTimeout(timeoutId);
+  }
+}
+
+/**
+ * Race a checkpoint's interactive confirm against its timeout and the run
+ * abort signal. A UI prompt that never resolves would otherwise hang the run
+ * forever — holding the lease — and Esc/pause could not unblock it.
+ */
+async function raceCheckpointConfirm(
+  confirm: (promptText: string, options: CheckpointOptions) => Promise<unknown>,
+  promptText: string,
+  checkpointOptions: CheckpointOptions,
+  signal: AbortSignal | undefined,
+): Promise<unknown> {
+  const timeoutMs = checkpointOptions.timeoutMs;
+  if (timeoutMs == null && !signal) return confirm(promptText, checkpointOptions);
+
+  let timer: NodeJS.Timeout | undefined;
+  let onAbort: (() => void) | undefined;
+  const cleanup = () => {
+    if (timer) clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+  };
+  const guard = new Promise<never>((_, reject) => {
+    const fail = (error: WorkflowError) => {
+      cleanup();
+      reject(error);
+    };
+    onAbort = () =>
+      fail(
+        new WorkflowError("workflow aborted", WorkflowErrorCode.WORKFLOW_ABORTED, {
+          recoverable: true,
+        }),
+      );
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    if (timeoutMs != null) {
+      timer = setTimeout(
+        () =>
+          fail(
+            new WorkflowError(
+              `checkpoint timed out after ${timeoutMs}ms`,
+              WorkflowErrorCode.AGENT_TIMEOUT,
+              { recoverable: true },
+            ),
+          ),
+        timeoutMs,
+      );
+    }
+  });
+
+  try {
+    return await Promise.race([confirm(promptText, checkpointOptions), guard]);
+  } finally {
+    cleanup();
   }
 }

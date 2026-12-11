@@ -83,6 +83,20 @@ export async function runWorkflow(script, options = {}) {
         tokenUsage: { input: 0, output: 0, total: 0, cost: 0, cacheRead: 0, cacheWrite: 0 },
         depth: 0,
     };
+    // Resume seeds the spend accrued by the previous execution. Without this the
+    // run-wide budget restarts at zero and a resumed run can spend it twice.
+    if (!options.sharedRuntime && options.initialTokenUsage) {
+        const prior = options.initialTokenUsage;
+        shared.tokenUsage = {
+            input: prior.input ?? 0,
+            output: prior.output ?? 0,
+            total: prior.total ?? 0,
+            cost: prior.cost ?? 0,
+            cacheRead: prior.cacheRead ?? 0,
+            cacheWrite: prior.cacheWrite ?? 0,
+        };
+        shared.spent = prior.total ?? 0;
+    }
     const limiter = shared.limiter;
     // One store instance per run; nested workflow() calls inherit the parent's store
     // so all agents across nesting levels share the same key-value space.
@@ -188,8 +202,8 @@ export async function runWorkflow(script, options = {}) {
         const hashMatches = cached != null && cached.hash === callHash;
         const cachedEmptyOutput = hashMatches && isEmptyTextAgentResult(cached.result, agentOptions.schema);
         if (hashMatches && !cachedEmptyOutput && callIndex < state.firstMiss) {
-            options.onAgentStart?.({ label, phase: assignedPhase, prompt, model: displayModel });
-            options.onAgentEnd?.({ label, phase: assignedPhase, result: cached.result, tokens: 0, model: displayModel });
+            options.onAgentStart?.({ label, phase: assignedPhase, prompt, model: displayModel, callIndex });
+            options.onAgentEnd?.({ label, phase: assignedPhase, result: cached.result, tokens: 0, model: displayModel, callIndex });
             // Apply this agent's write delta so live agents later in the run see a
             // consistent store. Additive apply preserves parallel-agent writes that
             // came from higher-callIndex agents finishing before this one.
@@ -205,7 +219,7 @@ export async function runWorkflow(script, options = {}) {
             const timeout = agentOptions.timeoutMs !== undefined ? agentOptions.timeoutMs : agentTimeoutMs;
             const retryAttempts = normalizeAgentRetries(agentOptions.retries ?? options.agentRetries ?? 0);
             const maxAttempts = retryAttempts + 1;
-            options.onAgentStart?.({ label, phase: assignedPhase, prompt, model: displayModel });
+            options.onAgentStart?.({ label, phase: assignedPhase, prompt, model: displayModel, callIndex });
             // Optional per-agent worktree isolation (deterministic name -> stable resume keys).
             // Precedence: explicit call-site isolation > agentDef isolation.
             // Note: passing { isolation: undefined } falls through ?? to the def's value — there
@@ -239,15 +253,20 @@ export async function runWorkflow(script, options = {}) {
             try {
                 for (let attempt = 1; attempt <= maxAttempts; attempt++) {
                     usage = undefined;
+                    const attemptController = new AbortController();
+                    const onExternalAbort = () => attemptController.abort();
                     try {
                         throwIfAborted();
-                        // Run agent with timeout
+                        if (options.signal)
+                            options.signal.addEventListener("abort", onExternalAbort, { once: true });
+                        // Run agent with timeout. On expiry, abort the subagent session so
+                        // its in-flight tool subprocess tree is killed before the race settles.
                         const result = await withTimeout(agentRunner.run(prompt, {
                             label,
                             // Identifiable name for persisted sessions (persistAgentSessions).
                             sessionName: `workflow:${runId} ${label}`,
                             schema: agentOptions.schema,
-                            signal: options.signal,
+                            signal: attemptController.signal,
                             instructions: buildAgentInstructions(assignedPhase, agentOptions, agentDef, resolvedIsolation),
                             model: modelSpec,
                             tier: agentOptions.tier,
@@ -271,9 +290,9 @@ export async function runWorkflow(script, options = {}) {
                                 usage = u;
                             },
                             onHistory: (history) => {
-                                options.onAgentHistory?.({ label, phase: assignedPhase, history });
+                                options.onAgentHistory?.({ label, phase: assignedPhase, history, callIndex });
                             },
-                        }), timeout, label);
+                        }), timeout, label, () => attemptController.abort());
                         throwIfAborted();
                         if (isEmptyTextAgentResult(result, agentOptions.schema)) {
                             throw new WorkflowError("Subagent produced no assistant output", WorkflowErrorCode.AGENT_EMPTY_OUTPUT, {
@@ -291,6 +310,7 @@ export async function runWorkflow(script, options = {}) {
                         options.onAgentEnd?.({
                             label,
                             phase: assignedPhase,
+                            callIndex,
                             result,
                             tokens,
                             worktree: runCwd,
@@ -311,6 +331,7 @@ export async function runWorkflow(script, options = {}) {
                         options.onAgentEnd?.({
                             label,
                             phase: assignedPhase,
+                            callIndex,
                             result: null,
                             tokens,
                             worktree: runCwd,
@@ -324,6 +345,10 @@ export async function runWorkflow(script, options = {}) {
                             return null;
                         }
                         throw workflowError;
+                    }
+                    finally {
+                        if (options.signal)
+                            options.signal.removeEventListener("abort", onExternalAbort);
                     }
                 }
                 return null;
@@ -411,6 +436,11 @@ export async function runWorkflow(script, options = {}) {
                 // A nested run is its own script; never reuse the parent's resume journal.
                 resumeJournal: undefined,
                 resumeFromRunId: undefined,
+                // The nested run's callSeq restarts at 0, so its journal entries would
+                // collide with the parent's indices (the manager keeps one entry per
+                // index, last write wins). A nested run is never resumed on its own, so
+                // it must not journal into the parent at all.
+                onAgentJournal: undefined,
                 runId: `${runId}-nested${shared.depth}`,
                 persistLogs: false,
             });
@@ -553,7 +583,7 @@ export async function runWorkflow(script, options = {}) {
         shared.agentCount++;
         let reply;
         if (options.confirm) {
-            reply = await options.confirm(promptText, checkpointOptions);
+            reply = await raceCheckpointConfirm(options.confirm, promptText, checkpointOptions, options.signal);
         }
         else if (checkpointOptions.headless === "abort") {
             throw new WorkflowError(`checkpoint "${promptText}" needs human input but none is available (headless run)`, WorkflowErrorCode.WORKFLOW_ABORTED, { recoverable: false });
@@ -602,8 +632,6 @@ export async function runWorkflow(script, options = {}) {
         if (logFile) {
             log(`Logs persisted to ${logFile}`);
         }
-        // Emit final token usage
-        options.onTokenUsage?.(shared.tokenUsage);
         return {
             meta,
             result: result,
@@ -616,6 +644,9 @@ export async function runWorkflow(script, options = {}) {
         };
     }
     finally {
+        // Emit token usage on every terminal path — success, failure, pause/abort —
+        // so a persisted/resumed run keeps the spend accrued before the interruption.
+        options.onTokenUsage?.(shared.tokenUsage);
         // Dispose the store only when this run created it; nested runs inherit the
         // parent's store and must not tear it down while the parent is still running.
         if (!options.sharedStore)
@@ -778,6 +809,9 @@ function hashAgentCall(prompt, model, phase, options, agentDefKey) {
         // this call's cached result on a later resume.
         agentDef: agentDefKey,
         schema: options.schema ?? null,
+        // Call-site isolation changes the agent's working directory (worktree), so it
+        // must invalidate the journal entry on resume.
+        isolation: options.isolation ?? null,
     });
     return createHash("sha256").update(identity).digest("hex");
 }
@@ -817,12 +851,20 @@ function normalizeAgentRetries(value) {
 /**
  * Run a promise with a timeout.
  */
-async function withTimeout(promise, ms, label) {
+async function withTimeout(promise, ms, label, onTimeout) {
     if (ms === null)
         return promise;
     let timeoutId;
     const timeoutPromise = new Promise((_, reject) => {
         timeoutId = setTimeout(() => {
+            // Abort the work before settling the race: a timed-out agent must not be
+            // left running with an in-flight tool subprocess.
+            try {
+                onTimeout?.();
+            }
+            catch {
+                // Never let an abort failure mask the timeout itself.
+            }
             reject(new WorkflowError(`Agent "${label}" timed out after ${ms}ms; raise or omit timeoutMs/agentTimeoutMs to allow longer runs`, WorkflowErrorCode.AGENT_TIMEOUT, { recoverable: true }));
         }, ms);
     });
@@ -832,5 +874,48 @@ async function withTimeout(promise, ms, label) {
     finally {
         if (timeoutId)
             clearTimeout(timeoutId);
+    }
+}
+/**
+ * Race a checkpoint's interactive confirm against its timeout and the run
+ * abort signal. A UI prompt that never resolves would otherwise hang the run
+ * forever — holding the lease — and Esc/pause could not unblock it.
+ */
+async function raceCheckpointConfirm(confirm, promptText, checkpointOptions, signal) {
+    const timeoutMs = checkpointOptions.timeoutMs;
+    if (timeoutMs == null && !signal)
+        return confirm(promptText, checkpointOptions);
+    let timer;
+    let onAbort;
+    const cleanup = () => {
+        if (timer)
+            clearTimeout(timer);
+        if (signal && onAbort)
+            signal.removeEventListener("abort", onAbort);
+    };
+    const guard = new Promise((_, reject) => {
+        const fail = (error) => {
+            cleanup();
+            reject(error);
+        };
+        onAbort = () => fail(new WorkflowError("workflow aborted", WorkflowErrorCode.WORKFLOW_ABORTED, {
+            recoverable: true,
+        }));
+        if (signal) {
+            if (signal.aborted) {
+                onAbort();
+                return;
+            }
+            signal.addEventListener("abort", onAbort, { once: true });
+        }
+        if (timeoutMs != null) {
+            timer = setTimeout(() => fail(new WorkflowError(`checkpoint timed out after ${timeoutMs}ms`, WorkflowErrorCode.AGENT_TIMEOUT, { recoverable: true })), timeoutMs);
+        }
+    });
+    try {
+        return await Promise.race([confirm(promptText, checkpointOptions), guard]);
+    }
+    finally {
+        cleanup();
     }
 }

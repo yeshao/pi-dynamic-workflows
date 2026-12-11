@@ -23,13 +23,15 @@ export interface ModelTierConfig {
 /** Path to the model tiers JSON config file (~/.pi/workflows/model-tiers.json). */
 export declare function getModelTierConfigPath(): string;
 /**
- * Substrings that identify small/cheap models (case-insensitive).
+ * Boundary-matched hints that identify small/cheap models (case-insensitive).
  * Used by `rankByCapability` to rank models lowest so a mini/flash/haiku model
- * never lands in a higher tier than a model without this hint.
+ * never lands in a higher tier than a model without this hint. Hints match on
+ * non-letter boundaries so "gemini" (which contains "mini") is not scored
+ * small.
  */
 export declare const SMALL_MODEL_HINTS: readonly ["mini", "flash", "haiku", "nano", "small"];
 /**
- * Substrings that identify large/capable models (case-insensitive).
+ * Boundary-matched hints that identify large/capable models (case-insensitive).
  * Used by `rankByCapability` to rank models highest so they are preferred for
  * the big tier over models without this hint.
  */

@@ -59,6 +59,18 @@ export interface PersistedRunState {
   };
   /** Cached agent results for resume, keyed by deterministic call index. */
   journal?: Array<{ index: number; hash: string; result: unknown }>;
+  /**
+   * Serializable subset of the ExecOptions used at start, replayed by resume().
+   * Custom tool definitions are kept in memory (they contain functions and do
+   * not survive JSON), so they are intentionally not persisted here.
+   */
+  exec?: {
+    maxAgents?: number;
+    agentTimeoutMs?: number | null;
+    tokenBudget?: number | null;
+    concurrency?: number;
+    agentRetries?: number;
+  };
 }
 
 export interface RunPersistence {

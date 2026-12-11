@@ -8,6 +8,15 @@ export const MAX_AGENTS_PER_RUN = 1000;
 /** Default timeout for a single agent in milliseconds. Prevents a stalled agent from sitting in the panel indefinitely. */
 export const DEFAULT_AGENT_TIMEOUT_MS = 600_000;
 
+/**
+ * Default timeout (seconds) for a single bash tool call made by a workflow
+ * subagent. The per-agent timeout is unbounded by default (a review agent can
+ * legitimately run for tens of minutes), so a single command that never returns
+ * would otherwise hang the whole run. The SDK bash tool kills the child process
+ * tree when this expires; an agent can still override it per call.
+ */
+export const DEFAULT_BASH_TIMEOUT_SECONDS = 600;
+
 /** Maximum concurrent agents (matches Claude Code limit). */
 export const MAX_CONCURRENCY = 16;
 

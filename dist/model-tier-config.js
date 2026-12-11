@@ -28,17 +28,21 @@ export function getModelTierConfigPath() {
 // Capability hints
 // ---------------------------------------------------------------------------
 /**
- * Substrings that identify small/cheap models (case-insensitive).
+ * Boundary-matched hints that identify small/cheap models (case-insensitive).
  * Used by `rankByCapability` to rank models lowest so a mini/flash/haiku model
- * never lands in a higher tier than a model without this hint.
+ * never lands in a higher tier than a model without this hint. Hints match on
+ * non-letter boundaries so "gemini" (which contains "mini") is not scored
+ * small.
  */
 export const SMALL_MODEL_HINTS = ["mini", "flash", "haiku", "nano", "small"];
 /**
- * Substrings that identify large/capable models (case-insensitive).
+ * Boundary-matched hints that identify large/capable models (case-insensitive).
  * Used by `rankByCapability` to rank models highest so they are preferred for
  * the big tier over models without this hint.
  */
 export const BIG_MODEL_HINTS = ["opus", "pro", "ultra", "large", "plus"];
+const SMALL_MODEL_PATTERNS = SMALL_MODEL_HINTS.map((hint) => new RegExp(`(^|[^a-z])${hint}([^a-z]|$)`));
+const BIG_MODEL_PATTERNS = BIG_MODEL_HINTS.map((hint) => new RegExp(`(^|[^a-z])${hint}([^a-z]|$)`));
 /**
  * Capability score for a single model spec: +1 if it matches a big-model hint,
  * -1 if it matches a small-model hint, 0 otherwise. If a model happens to
@@ -48,9 +52,9 @@ export const BIG_MODEL_HINTS = ["opus", "pro", "ultra", "large", "plus"];
  */
 function capabilityScore(model) {
     const lower = model.toLowerCase();
-    if (SMALL_MODEL_HINTS.some((hint) => lower.includes(hint)))
+    if (SMALL_MODEL_PATTERNS.some((pattern) => pattern.test(lower)))
         return -1;
-    if (BIG_MODEL_HINTS.some((hint) => lower.includes(hint)))
+    if (BIG_MODEL_PATTERNS.some((pattern) => pattern.test(lower)))
         return 1;
     return 0;
 }
